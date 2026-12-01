@@ -12,11 +12,14 @@ Global/community summaries (Edge et al., 2024) are a stretch goal; this is the *
 from __future__ import annotations
 
 import argparse
+import json
 import re
 from collections import deque
 from functools import lru_cache
 
-from . import llm
+import networkx as nx
+
+from . import config, llm
 from .flat_rag import generate
 from .graph_build import canon, load
 from .retriever import get_retriever, tokenize
@@ -44,8 +47,34 @@ def seeds(question: str, g=None, k_pages: int = 3) -> list[str]:
       2. the pages of the top-`k_pages` BM25 chunks for the question ("page:<slug>").
     """
     g = g or graph()
-    # Part 6 — TODO: label match in the question + BM25 page seeds
-    raise NotImplementedError("TODO(Part 6): label match in the question + BM25 page seeds")
+    q_canon = canon(question)
+    candidates: list[tuple[str, str]] = []
+    for n, d in g.nodes(data=True):
+        if d.get("type") in ("Page", "Section", "Object"):
+            continue
+        lbl = canon(d.get("label", ""))
+        if not lbl:
+            continue
+        if " " not in lbl and len(lbl) < 4:
+            continue
+        candidates.append((n, lbl))
+    candidates.sort(key=lambda item: (-len(item[1]), item[0]))
+
+    matched: list[str] = []
+    for n, lbl in candidates:
+        pattern = rf"(?<![a-z0-9_.]){re.escape(lbl)}(?!(?:[a-z0-9_]|\.[a-z0-9_]))"
+        if re.search(pattern, q_canon):
+            matched.append(n)
+
+    page_seeds: list[str] = []
+    for c in get_retriever().search(question, k_pages * 3):
+        pnode = f"page:{c['slug']}"
+        if pnode in g and pnode not in page_seeds:
+            page_seeds.append(pnode)
+            if len(page_seeds) >= k_pages:
+                break
+
+    return list(dict.fromkeys(matched + page_seeds))
 
 
 # --------------------------------------------------------------------------- expand
@@ -55,8 +84,33 @@ def expand(g, start: list[str], hops: int = 2) -> tuple[set[str], list[tuple]]:
     A node with total degree > HUB_DEGREE may be reached but is not expanded further
     (seeds are always expanded). Returns (visited nodes, list of traversed edges as
     (u, v, data) tuples, each edge once)."""
-    # Part 6 — TODO: BFS over in+out edges with relation filter and hub cut-off
-    raise NotImplementedError("TODO(Part 6): BFS over in+out edges with relation filter and hub cut-off")
+    valid_starts = [s for s in dict.fromkeys(start) if s in g]
+    seed_set = set(valid_starts)
+    visited = set(valid_starts)
+    frontier = valid_starts
+    seen_edges: set[tuple[str, str, int | str]] = set()
+    edges: list[tuple] = []
+
+    for _ in range(hops):
+        next_frontier: list[str] = []
+        for n in frontier:
+            if n not in seed_set and g.degree(n) > HUB_DEGREE:
+                continue
+            incident = list(g.out_edges(n, keys=True, data=True)) + list(g.in_edges(n, keys=True, data=True))
+            for u, v, k, d in incident:
+                if d.get("relation") in SKIP_RELATIONS:
+                    continue
+                if (u, v, k) not in seen_edges:
+                    seen_edges.add((u, v, k))
+                    edges.append((u, v, d))
+                other = v if u == n else u
+                if other not in visited:
+                    visited.add(other)
+                    next_frontier.append(other)
+        frontier = next_frontier
+        if not frontier:
+            break
+    return visited, edges
 
 
 # --------------------------------------------------------------------------- textualize
@@ -77,8 +131,60 @@ def textualize(g, question: str, nodes: set[str], edges: list[tuple]) -> tuple[s
       cite them, keep MAX_PAGES, and add the best BM25 chunk *from that page* for the question.
       Format passages as "[slug] text" so generate() can cite them.
     """
-    # Part 6 — TODO: rank + format facts, then attach one passage per top page
-    raise NotImplementedError("TODO(Part 6): rank + format facts, then attach one passage per top page")
+    q_tokens = set(tokenize(question))
+    kept = [
+        (u, v, d) for u, v, d in edges
+        if d.get("layer") == "llm" or d.get("relation") in {"RELATED", "LINKS_TO", "MENTIONS"}
+    ]
+    kept.sort(key=lambda e: _edge_score(e[2], q_tokens, g, e[0], e[1]), reverse=True)
+    kept = kept[:MAX_FACTS]
+
+    fact_lines: list[str] = []
+    cite_counts: dict[str, int] = {n[5:]: 0 for n in nodes if n.startswith("page:")}
+    for u, v, d in kept:
+        src = d.get("source", "")
+        if d.get("layer") == "llm" and d.get("evidence"):
+            fact_lines.append(f"{_label(g, u)} -[{d['relation']}]-> {_label(g, v)}   [{src}] \"{d['evidence']}\"")
+        else:
+            fact_lines.append(f"{_label(g, u)} -[{d['relation']}]-> {_label(g, v)}   [{src}]")
+        touched = set()
+        if src and f"page:{src}" in nodes:
+            touched.add(src)
+        elif d.get("relation") == "RELATED":
+            if u.startswith("page:") and u in nodes:
+                touched.add(u[5:])
+            if v.startswith("page:") and v in nodes:
+                touched.add(v[5:])
+        for slug in touched:
+            cite_counts[slug] = cite_counts.get(slug, 0) + 1
+
+    retriever = get_retriever()
+    chunk_scores = retriever.bm25.scores(tokenize(question))
+    best_chunk_for: dict[str, tuple[float, dict]] = {}
+    for idx, ch in enumerate(retriever.chunks):
+        slug = ch["slug"]
+        if slug not in cite_counts:
+            continue
+        sc = chunk_scores[idx]
+        if slug not in best_chunk_for or sc > best_chunk_for[slug][0]:
+            best_chunk_for[slug] = (sc, ch)
+
+    ranked_pages = sorted(
+        cite_counts,
+        key=lambda slug: (-cite_counts[slug], -best_chunk_for.get(slug, (-1.0, {}))[0], slug),
+    )[:MAX_PAGES]
+
+    passages = [
+        f"[{best_chunk_for[slug][1]['slug']}] {best_chunk_for[slug][1]['text']}"
+        for slug in ranked_pages
+        if slug in best_chunk_for
+    ]
+    parts = []
+    if fact_lines:
+        parts.append("Facts:\n" + "\n".join(fact_lines))
+    if passages:
+        parts.append("Passages:\n" + "\n\n".join(passages))
+    return "\n\n".join(parts), ranked_pages
 
 
 # --------------------------------------------------------------------------- answer
@@ -110,14 +216,94 @@ def related(entity: str, g=None) -> list[str]:
     return sorted(set(out))
 
 
+# ---------------------------------------------------- stretch: global summaries (Louvain)
+COMMUNITY_FILE = config.OUT / "community_summaries.json"
+_COMM_SYSTEM = """Summarize one knowledge-graph community from the Graph Nexus SDK documentation.
+Keep exact API names, options, defaults, limitations, and preserve source page slugs in [slug] format.
+Write a concise 4-6 bullet summary of the main concepts, capabilities, and rules in this community."""
+_MAP_SYSTEM = """Extract ONLY facts from this community summary that help answer the question.
+Keep source citations in [slug] brackets exactly as written.
+If the community summary contains nothing relevant to the question, reply exactly: NONE"""
+
+
+def build_community_summaries(g=None, force: bool = False) -> list[dict]:
+    """Bonus (Microsoft GraphRAG Global Search): cluster non-structural edges via Louvain
+    and summarize each community, caching results in out/community_summaries.json."""
+    if COMMUNITY_FILE.exists() and not force:
+        return json.loads(COMMUNITY_FILE.read_text(encoding="utf-8"))
+    g = g or graph()
+    ug = nx.Graph()
+    for u, v, d in g.edges(data=True):
+        if d.get("relation") not in SKIP_RELATIONS:
+            w = float(d.get("weight", 1.0))
+            if ug.has_edge(u, v):
+                ug[u][v]["weight"] += w
+            else:
+                ug.add_edge(u, v, weight=w)
+    comms = sorted(nx.community.louvain_communities(ug, seed=42), key=len, reverse=True)
+
+    jobs: list[tuple[int, list[str], str]] = []
+    for cid, cnodes in enumerate(comms):
+        pages = sorted(n[5:] for n in cnodes if n.startswith("page:"))
+        lines: list[str] = []
+        for u, v, d in g.edges(data=True):
+            if u in cnodes and v in cnodes and d.get("layer") == "llm":
+                src = d.get("source", "")
+                lines.append(f"- {_label(g, u)} -[{d['relation']}]-> {_label(g, v)} [{src}] \"{d.get('evidence', '')}\"")
+        if not lines:
+            for u, v, d in g.edges(data=True):
+                if u in cnodes and v in cnodes and d.get("relation") in {"MENTIONS", "LINKS_TO"}:
+                    lines.append(f"- {_label(g, u)} -[{d['relation']}]-> {_label(g, v)} [{d.get('source', '')}]")
+        if lines:
+            jobs.append((cid, pages, "\n".join(lines[:60])))
+
+    def _summarize(job):
+        cid, pages, body = job
+        prompt = f"Community {cid} pages: {', '.join(pages[:15])}\n\nFacts:\n{body}"
+        text = llm.chat(prompt, system=_COMM_SYSTEM, tier="fast", max_tokens=500).strip()
+        return {"id": cid, "size": len(comms[cid]), "pages": pages, "summary": text}
+
+    summaries = llm.pmap(_summarize, jobs)
+    COMMUNITY_FILE.write_text(json.dumps(summaries, indent=2, ensure_ascii=False), encoding="utf-8")
+    return summaries
+
+
+def global_answer(question: str) -> dict:
+    """Global Search (Map-Reduce) over Louvain community summaries for corpus-wide / aggregation queries."""
+    summaries = build_community_summaries()
+
+    def _map(comm):
+        prompt = f"Question: {question}\n\nCommunity {comm['id']} summary:\n{comm['summary']}"
+        res = llm.chat(prompt, system=_MAP_SYSTEM, tier="fast", max_tokens=300).strip()
+        return None if res.upper() == "NONE" else (comm, res)
+
+    mapped = [m for m in llm.pmap(_map, summaries) if m is not None]
+    if not mapped:
+        context = "\n\n".join(f"Community {c['id']}: {c['summary']}" for c in summaries[:5])
+        pages = list(dict.fromkeys(s for c in summaries[:5] for s in c["pages"]))[:MAX_PAGES]
+    else:
+        context = "\n\n".join(f"Community {c['id']}:\n{txt}" for c, txt in mapped)
+        cited = re.findall(r"\[([a-z0-9][a-z0-9-]*)\]", context)
+        known = {s for c, _ in mapped for s in c["pages"]}
+        pages = list(dict.fromkeys(s for s in cited if s in known))
+    return {"answer": generate(question, context), "pages": pages,
+            "communities_used": len(mapped), "context_tokens": llm.approx_tokens(context)}
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("question", nargs="*")
     ap.add_argument("--related")
     ap.add_argument("--hybrid", action="store_true")
+    ap.add_argument("--global", dest="global_search", action="store_true", help="stretch: Louvain global search")
     args = ap.parse_args()
     if args.related:
         print("\n".join(related(args.related)) or "(no semantic edges: did you build with the LLM layer?)")
+    elif args.global_search:
+        q = " ".join(args.question) or "Which of the centrality measures documented by Nexus take link direction into account, and which one ignores it?"
+        out = global_answer(q)
+        print(out["answer"], "\n\npages:", ", ".join(out["pages"]))
+        print("communities_used:", out["communities_used"], "| context_tokens:", out["context_tokens"])
     else:
         q = " ".join(args.question) or "Can I use the 3D view together with map mode?"
         out = answer(q, hybrid=args.hybrid)

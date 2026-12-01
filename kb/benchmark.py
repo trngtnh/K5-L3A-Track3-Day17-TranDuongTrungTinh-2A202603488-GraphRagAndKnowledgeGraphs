@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from collections import defaultdict
 
@@ -43,8 +44,10 @@ def load_questions() -> list[dict]:
 def page_recall(pages: list[str], gold: list[str]) -> float | None:
     """Fraction of gold pages that appear in `pages`. None when there are no gold pages
     (unanswerable questions), so they do not distort the average."""
-    # Part 7 — TODO: recall over gold pages, None for empty gold
-    raise NotImplementedError("TODO(Part 7): recall over gold pages, None for empty gold")
+    if not gold:
+        return None
+    pset = set(pages)
+    return sum(1 for g in gold if g in pset) / len(gold)
 
 
 JUDGE_SYSTEM = """You grade answers about a software SDK against a reference answer.
@@ -64,8 +67,28 @@ def judge(q: dict, answer: str) -> dict:
     """LLM-as-judge on the strong tier. Returns {"score": float in {0, 0.5, 1}, "reason": str}.
     Shortcut without an LLM call: for an unanswerable question, an answer containing ABSTAIN
     scores 1. Clamp anything unexpected to the nearest allowed value."""
-    # Part 7 — TODO: abstention shortcut, prompt, parse, clamp
-    raise NotImplementedError("TODO(Part 7): abstention shortcut, prompt, parse, clamp")
+    if q.get("type") == "unanswerable" and ABSTAIN in answer.lower():
+        return {"score": 1.0, "reason": "Abstained appropriately on unanswerable question."}
+    expected = q.get("expected", "")
+    expected_str = "\n".join(f"- {e}" for e in expected) if isinstance(expected, list) else str(expected)
+    prompt = (
+        f"Question ({q.get('type', '')}): {q['question']}\n\n"
+        f"Reference key points:\n{expected_str}\n\n"
+        f"Model answer:\n{answer}"
+    )
+    raw = llm.chat(prompt, system=JUDGE_SYSTEM, tier="strong", max_tokens=250)
+    data = llm.parse_json(raw, default={})
+    if not isinstance(data, dict):
+        data = {}
+    try:
+        val = float(data.get("score", 0.0))
+    except (TypeError, ValueError):
+        val = 0.0
+    if math.isnan(val) or math.isinf(val):
+        val = 0.0
+    clamped = float(min((0.0, 0.5, 1.0), key=lambda a: abs(a - val)))
+    reason = str(data.get("reason") or "").strip()
+    return {"score": clamped, "reason": reason}
 
 
 # --------------------------------------------------------------------------- run
